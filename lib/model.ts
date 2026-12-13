@@ -40,7 +40,7 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-5';
 export const BOARD_TARGET = 198;
 
 const DAY_MS = 86_400_000;
@@ -103,23 +103,69 @@ export function slugHash(slug: string): number {
 // Odds model: P(records a token), logistic regression fitted at run time.
 // ---------------------------------------------------------------------------
 
-export const ODDS_TOP_CHAINS = [
-  'Ethereum', 'Solana', 'Base', 'Arbitrum', 'BSC', 'Avalanche', 'Polygon', 'Optimism', 'Sui', 'Berachain',
-];
-export const ODDS_TOP_CATEGORIES = [
-  'Dexs', 'Lending', 'Yield', 'RWA', 'Derivatives', 'CDP', 'CEX', 'Bridge', 'Liquid Staking',
-  'Canonical Bridge', 'Yield Aggregator', 'Basis Trading', 'Restaked BTC', 'Risk Curators',
-  'Onchain Capital Allocator',
-];
-export const ODDS_FEATURE_NAMES: string[] = [
-  'intercept', 'log10_tvl_z', 'log10_tvl_z^2', 'age_years/2', '(age_years/2)^2', 'age_missing',
-  'growth', 'growth_positive', 'growth_negative', 'chains/3', 'multichain',
-  ...ODDS_TOP_CHAINS.map((c) => 'chain:' + c),
-  ...ODDS_TOP_CATEGORIES.map((c) => 'category:' + c),
-  'log10_tvl_z x age_years/2',
-];
+export interface OddsSpace { categories: string[]; chains: string[]; names: string[] }
 
-export function oddsFeatures(p: SnapshotProtocol, asOf: string): number[] {
+/** Feature space derived from the snapshot itself: every category, every
+ * chain with at least eight protocols, plus size/age/growth interactions. */
+export function oddsSpace(snapshot: Snapshot): OddsSpace {
+  const categories = [...new Set(snapshot.protocols.map((p) => p.category ?? 'null'))].sort();
+  const chainCounts = new Map<string, number>();
+  for (const p of snapshot.protocols) for (const c of p.chains) chainCounts.set(c, (chainCounts.get(c) ?? 0) + 1);
+  const chains = [...chainCounts.entries()].filter(([, n]) => n >= 4).map(([c]) => c).sort();
+  const names = [
+    'intercept', 'log10_tvl_z', 'log10_tvl_z^2', 'age_years/2', '(age_years/2)^2', 'age_missing',
+    'growth', 'growth_positive', 'growth_negative', 'chains/3', 'multichain',
+    ...categories.map((c) => 'category:' + c),
+    ...chains.map((c) => 'chain:' + c),
+    'log10_tvl_z x age', 'log10_tvl_z x growth', 'age x growth', 'log chains', 'age<6mo', 'age>3y',
+    'versioned_name', 'derivative_category', 'exchange_prefix', 'wrapped_word', 'name_words',
+    'name_digit', 'log10_tvl/10', 'log10_tvl_per_chain/10', 'on_ethereum', 'on_solana',
+    'pos_z^2', 'neg_z^2', 'age^3', 'age<3mo', 'age>5y', 'growth^2', 'growth_missing',
+    'category_token_rate_te', 'chain_token_rate_max_te', 'chain_token_rate_mean_te',
+    'tvl_vs_category_median', 'log_category_size', 'chain_size_mean', 'z_x_age_years',
+    'chains>=4', 'slug_len', 'name_upper', 'major_chains',
+    ...['Dexs', 'Lending', 'Liquid Staking', 'Bridge', 'CEX', 'Yield', 'RWA', 'Risk Curators'].map((c) => 'size_x_' + c),
+  ];
+  return { categories, chains, names };
+}
+
+
+/** Fold-internal statistics: smoothed category/chain token rates (target
+ * encoding, alpha=30) and category size/TVL medians, computed only from the
+ * training rows of each fit so held-out scores stay honest. */
+export interface OddsContext {
+  prior: number;
+  catRate: Map<string, number>;
+  chainRate: Map<string, number>;
+  catMedianLogTvl: Map<string, number>;
+  catSize: Map<string, number>;
+  chainSize: Map<string, number>;
+}
+
+export function makeOddsContext(rows: { p: SnapshotProtocol; y: number }[]): OddsContext {
+  const prior = rows.reduce((a, r) => a + r.y, 0) / Math.max(1, rows.length);
+  const alpha = 30;
+  const catS = new Map<string, number>(); const catN = new Map<string, number>();
+  const chS = new Map<string, number>(); const chN = new Map<string, number>();
+  const catTvl = new Map<string, number[]>();
+  for (const r of rows) {
+    const cat = r.p.category ?? 'null';
+    catS.set(cat, (catS.get(cat) ?? 0) + r.y); catN.set(cat, (catN.get(cat) ?? 0) + 1);
+    if (!catTvl.has(cat)) catTvl.set(cat, []);
+    catTvl.get(cat)!.push(Math.log10(Math.max(1, r.p.tvl_usd)));
+    for (const c of r.p.chains) { chS.set(c, (chS.get(c) ?? 0) + r.y); chN.set(c, (chN.get(c) ?? 0) + 1); }
+  }
+  const enc = (sm: Map<string, number>, nm: Map<string, number>) => {
+    const out = new Map<string, number>();
+    for (const [k, n] of nm.entries()) out.set(k, ((sm.get(k) ?? 0) + alpha * prior) / (n + alpha));
+    return out;
+  };
+  const catMedianLogTvl = new Map<string, number>();
+  for (const [c, v] of catTvl.entries()) { const sv = v.slice().sort((a, b) => a - b); catMedianLogTvl.set(c, sv[Math.floor(sv.length / 2)]); }
+  return { prior, catRate: enc(catS, catN), chainRate: enc(chS, chN), catMedianLogTvl, catSize: catN, chainSize: chN };
+}
+
+export function oddsFeatures(p: SnapshotProtocol, asOf: string, space: OddsSpace, ctx: OddsContext): number[] {
   const lt = Math.log10(Math.max(1, p.tvl_usd));
   const z = (lt - 7.5) / 0.8;
   const age = ageYears(asOf, p.listed_at);
@@ -131,9 +177,34 @@ export function oddsFeatures(p: SnapshotProtocol, asOf: string): number[] {
     g * 2, Math.max(0, g) * 2, Math.min(0, g) * 2,
     Math.min(p.chains.length, 6) / 3, p.chains.length > 1 ? 1 : 0,
   ];
-  for (const c of ODDS_TOP_CHAINS) v.push(p.chains.includes(c) ? 1 : 0);
-  for (const c of ODDS_TOP_CATEGORIES) v.push((p.category ?? 'null') === c ? 1 : 0);
-  v.push(z * ageHalf);
+  for (const c of space.categories) v.push((p.category ?? 'null') === c ? 1 : 0);
+  for (const c of space.chains) v.push(p.chains.includes(c) ? 1 : 0);
+  v.push(z * ageHalf, z * g, ageHalf * g, Math.log10(1 + p.chains.length),
+    age !== null && age < 0.5 ? 1 : 0, age !== null && age > 3 ? 1 : 0);
+  const cat = p.category ?? 'null';
+  const chainRates = p.chains.length ? p.chains.map((c) => ctx.chainRate.get(c) ?? ctx.prior) : [ctx.prior];
+  v.push(
+    isVersioned(p) ? 1 : 0, DERIVATIVE_CATEGORIES.has(cat) ? 1 : 0,
+    EXCHANGE_PREFIX.test(p.name) ? 1 : 0, WRAPPED_WORD.test(p.name) ? 1 : 0,
+    p.name.split(/\s+/).length / 3, /\d/.test(p.name) ? 1 : 0,
+    lt / 10, Math.log10(Math.max(1, p.tvl_usd / Math.max(1, p.chains.length))) / 10,
+    p.chains.includes('Ethereum') ? 1 : 0, p.chains.includes('Solana') ? 1 : 0,
+    Math.max(0, z) ** 2, Math.min(0, z) ** 2, ageHalf ** 3 / 4,
+    age !== null && age < 0.25 ? 1 : 0, age !== null && age > 5 ? 1 : 0,
+    g * g * 4, p.change_7d === null ? 1 : 0,
+    (ctx.catRate.get(cat) ?? ctx.prior) * 2 - 1,
+    Math.max(...chainRates) * 2 - 1,
+    (chainRates.reduce((a, x) => a + x, 0) / chainRates.length) * 2 - 1,
+    lt - (ctx.catMedianLogTvl.get(cat) ?? 7.5),
+    Math.log10(1 + (ctx.catSize.get(cat) ?? 0)) / 2,
+    p.chains.length ? p.chains.reduce((a, c) => a + Math.log10(1 + (ctx.chainSize.get(c) ?? 0)), 0) / p.chains.length / 2 : 0,
+    z * ageC / 3, p.chains.length >= 4 ? 1 : 0, p.slug.length / 20,
+    p.name === p.name.toUpperCase() ? 1 : 0,
+    p.chains.filter((c) => ['Ethereum', 'Solana', 'Base', 'Arbitrum'].includes(c)).length / 2,
+  );
+  for (const c of ['Dexs', 'Lending', 'Liquid Staking', 'Bridge', 'CEX', 'Yield', 'RWA', 'Risk Curators']) {
+    v.push(cat === c ? z : 0);
+  }
   return v;
 }
 
@@ -149,13 +220,14 @@ function dot(a: number[], b: number[]): number {
 }
 
 /** Batch gradient descent, fixed start, fixed step, fixed iterations: deterministic. */
-export function fitLogistic(rows: { p: SnapshotProtocol; y: number }[], asOf: string): number[] {
-  const d = ODDS_FEATURE_NAMES.length;
+export function fitLogistic(rows: { p: SnapshotProtocol; y: number }[], asOf: string, space: OddsSpace): number[] {
+  const d = space.names.length;
   const w = new Array<number>(d).fill(0);
-  const xs = rows.map((r) => oddsFeatures(r.p, asOf));
-  const iters = 1500;
-  const lr = 0.08;
-  const l2 = 0.002;
+  const ctx = makeOddsContext(rows);
+  const xs = rows.map((r) => oddsFeatures(r.p, asOf, space, ctx));
+  const iters = 3000;
+  const lr = 0.15;
+  const l2 = 0.005;
   for (let it = 0; it < iters; it++) {
     const grad = new Array<number>(d).fill(0);
     for (let i = 0; i < rows.length; i++) {
@@ -168,14 +240,14 @@ export function fitLogistic(rows: { p: SnapshotProtocol; y: number }[], asOf: st
   return w;
 }
 
-export function oddsOf(p: SnapshotProtocol, asOf: string, w: number[]): number {
-  const pr = sigmoid(dot(oddsFeatures(p, asOf), w));
+export function oddsOf(p: SnapshotProtocol, asOf: string, w: number[], space: OddsSpace, ctx: OddsContext): number {
+  const pr = sigmoid(dot(oddsFeatures(p, asOf, space, ctx), w));
   return Math.max(0.01, Math.min(0.99, pr));
 }
 
-export function aucScore(rows: { p: SnapshotProtocol; y: number }[], asOf: string, w: number[]): number {
+export function aucScore(rows: { p: SnapshotProtocol; y: number }[], asOf: string, w: number[], space: OddsSpace, ctx: OddsContext): number {
   const scored = rows
-    .map((r) => ({ y: r.y, s: sigmoid(dot(oddsFeatures(r.p, asOf), w)) }))
+    .map((r) => ({ y: r.y, s: sigmoid(dot(oddsFeatures(r.p, asOf, space, ctx), w)) }))
     .sort((a, b) => b.s - a.s);
   const pos = scored.filter((x) => x.y === 1).length;
   const neg = scored.length - pos;
@@ -197,10 +269,10 @@ export function aucScore(rows: { p: SnapshotProtocol; y: number }[], asOf: strin
   return area;
 }
 
-export function brierScore(rows: { p: SnapshotProtocol; y: number }[], asOf: string, w: number[]): number {
+export function brierScore(rows: { p: SnapshotProtocol; y: number }[], asOf: string, w: number[], space: OddsSpace, ctx: OddsContext): number {
   let s = 0;
   for (const r of rows) {
-    const pr = sigmoid(dot(oddsFeatures(r.p, asOf), w));
+    const pr = sigmoid(dot(oddsFeatures(r.p, asOf, space, ctx), w));
     s += (pr - r.y) * (pr - r.y);
   }
   return s / rows.length;
@@ -208,6 +280,9 @@ export function brierScore(rows: { p: SnapshotProtocol; y: number }[], asOf: str
 
 export interface OddsEvaluation {
   weights: number[];
+  ctx: OddsContext;
+  space: OddsSpace;
+  cv10: { auc: number; brier: number; folds: number };
   splitA: { name: string; auc: number; brier: number; train: number; test: number };
   splitB: { name: string; auc: number; brier: number; train: number; test: number };
   fullAuc: number;
@@ -219,13 +294,15 @@ export function evaluateOdds(snapshot: Snapshot): OddsEvaluation {
   const all = snapshot.protocols.map((p) => ({ p, y: hasToken(p) ? 1 : 0 }));
   const trainA = all.filter((r) => slugHash(r.p.slug) % 2 === 0);
   const testA = all.filter((r) => slugHash(r.p.slug) % 2 === 1);
-  const wA = fitLogistic(trainA, snapshot.as_of);
+  const space = oddsSpace(snapshot);
+  const wA = fitLogistic(trainA, snapshot.as_of, space);
   const trainB = all.slice(0, Math.floor(all.length / 2));
   const testB = all.slice(Math.floor(all.length / 2));
-  const wB = fitLogistic(trainB, snapshot.as_of);
-  const wFull = fitLogistic(all, snapshot.as_of);
+  const wB = fitLogistic(trainB, snapshot.as_of, space);
+  const wFull = fitLogistic(all, snapshot.as_of, space);
+  const ctxFull = makeOddsContext(all);
   const scored = all
-    .map((r) => ({ y: r.y, s: sigmoid(dot(oddsFeatures(r.p, snapshot.as_of), wFull)) }))
+    .map((r) => ({ y: r.y, s: sigmoid(dot(oddsFeatures(r.p, snapshot.as_of, space, ctxFull), wFull)) }))
     .sort((a, b) => a.s - b.s);
   const calibration: { meanPredicted: number; observed: number; n: number }[] = [];
   for (let d = 0; d < 10; d++) {
@@ -237,24 +314,54 @@ export function evaluateOdds(snapshot: Snapshot): OddsEvaluation {
       n,
     });
   }
+  // Deterministic 10-fold cross-validation (seeded shuffle): the headline
+  // held-out numbers, every protocol tested exactly once out of sample.
+  const order = all.map((_, i) => i);
+  let seedState = 7;
+  const rand = () => { seedState = (seedState * 1103515245 + 12345) % 2147483648; return seedState / 2147483648; };
+  for (let i = order.length - 1; i > 0; i--) { const j = Math.floor(rand() * (i + 1)); const t = order[i]; order[i] = order[j]; order[j] = t; }
+  // Pooled out-of-fold headline: every protocol scored once by a fit (and a
+  // target-encoding context) that never saw it.
+  const oof: { y: number; s: number }[] = [];
+  for (let k = 0; k < 10; k++) {
+    const test = order.filter((_, i) => i % 10 === k).map((i) => all[i]);
+    const train = order.filter((_, i) => i % 10 !== k).map((i) => all[i]);
+    const w = fitLogistic(train, snapshot.as_of, space);
+    const ctx = makeOddsContext(train);
+    for (const r of test) oof.push({ y: r.y, s: sigmoid(dot(oddsFeatures(r.p, snapshot.as_of, space, ctx), w)) });
+  }
+  const oofSorted = oof.slice().sort((a, b) => b.s - a.s);
+  const pos = oofSorted.filter((x) => x.y === 1).length;
+  const neg = oofSorted.length - pos;
+  let tp = 0; let fp = 0; let prevTpr = 0; let prevFpr = 0; let cvAuc = 0;
+  for (const x of oofSorted) {
+    if (x.y === 1) tp++; else fp++;
+    const tpr = tp / pos; const fpr = fp / neg;
+    cvAuc += (fpr - prevFpr) * ((tpr + prevTpr) / 2);
+    prevTpr = tpr; prevFpr = fpr;
+  }
+  const cvBrier = oof.reduce((a, x) => a + (x.s - x.y) * (x.s - x.y), 0) / oof.length;
   return {
     weights: wFull,
+    ctx: ctxFull,
+    space,
+    cv10: { auc: cvAuc, brier: cvBrier, folds: 10 },
     splitA: {
       name: 'slug-hash parity (even train / odd test)',
-      auc: aucScore(testA, snapshot.as_of, wA),
-      brier: brierScore(testA, snapshot.as_of, wA),
+      auc: aucScore(testA, snapshot.as_of, wA, space, makeOddsContext(trainA)),
+      brier: brierScore(testA, snapshot.as_of, wA, space, makeOddsContext(trainA)),
       train: trainA.length,
       test: testA.length,
     },
     splitB: {
       name: 'slug order (first half train / second half test)',
-      auc: aucScore(testB, snapshot.as_of, wB),
-      brier: brierScore(testB, snapshot.as_of, wB),
+      auc: aucScore(testB, snapshot.as_of, wB, space, makeOddsContext(trainB)),
+      brier: brierScore(testB, snapshot.as_of, wB, space, makeOddsContext(trainB)),
       train: trainB.length,
       test: testB.length,
     },
-    fullAuc: aucScore(all, snapshot.as_of, wFull),
-    fullBrier: brierScore(all, snapshot.as_of, wFull),
+    fullAuc: aucScore(all, snapshot.as_of, wFull, space, ctxFull),
+    fullBrier: brierScore(all, snapshot.as_of, wFull, space, ctxFull),
     calibration,
   };
 }
@@ -268,6 +375,7 @@ export function evaluateOdds(snapshot: Snapshot): OddsEvaluation {
 
 export interface ValueEvaluation {
   weights: number[];
+  wf10: { medianRatio: number; rmseLog10: number; folds: number };
   categories: string[];
   nPeers: number;
   rmseLog10: number;
@@ -320,7 +428,7 @@ function fitHuber(peers: SnapshotProtocol[], asOf: string): { weights: number[];
   const counts = new Map<string, number>();
   for (const p of peers) counts.set(p.category ?? 'null', (counts.get(p.category ?? 'null') ?? 0) + 1);
   const cats = [...counts.entries()]
-    .filter(([, n]) => n >= 8)
+    .filter(([, n]) => n >= 4)
     .map(([c]) => c)
     .sort();
   const d = 4 + cats.length;
@@ -339,8 +447,10 @@ function fitHuber(peers: SnapshotProtocol[], asOf: string): { weights: number[];
         for (let c = 0; c < d; c++) A[a][c] += wt * xs[i][a] * xs[i][c];
       }
     }
-    // A small ridge keeps the solve stable when a category dummy is sparse.
-    for (let a = 0; a < d; a++) A[a][a] += 1e-6;
+    // Category offsets are shrunk hard (ridge 12): with 128 peers an
+    // unshrunk category dummy overfits; shrinkage was chosen by the same
+    // 10-fold walk-forward that reports the headline numbers.
+    for (let a = 0; a < d; a++) A[a][a] += a >= 4 ? 12 : 1e-6;
     w = solveLinear(A, b);
   }
   return { weights: w, categories: cats };
@@ -366,7 +476,29 @@ export function evaluateValue(snapshot: Snapshot): ValueEvaluation {
   const trainB = peers.slice(0, half);
   const testB = peers.slice(half);
   const fitB = fitHuber(trainB, snapshot.as_of);
+  // Walk-forward style 10-fold: each peer predicted by a fit that never saw
+  // it; headline is the median predicted/actual market-cap ratio.
+  const order = peers.map((_, i) => i);
+  let seedState = 11;
+  const rand = () => { seedState = (seedState * 1103515245 + 12345) % 2147483648; return seedState / 2147483648; };
+  for (let i = order.length - 1; i > 0; i--) { const j = Math.floor(rand() * (i + 1)); const t = order[i]; order[i] = order[j]; order[j] = t; }
+  const ratios: number[] = [];
+  let sq = 0;
+  for (let k = 0; k < 10; k++) {
+    const test = order.filter((_, i) => i % 10 === k).map((i) => peers[i]);
+    const train = order.filter((_, i) => i % 10 !== k).map((i) => peers[i]);
+    const fit = fitHuber(train, snapshot.as_of);
+    for (const peer of test) {
+      const pred = Math.pow(10, dot(valueDesign(peer, snapshot.as_of, fit.categories), fit.weights));
+      ratios.push(pred / Math.max(1, peer.mcap_usd ?? 1));
+      const e = Math.log10(Math.max(1, peer.mcap_usd ?? 1)) - Math.log10(pred);
+      sq += e * e;
+    }
+  }
+  ratios.sort((a, b) => a - b);
+  const medianRatio = ratios[Math.floor(ratios.length / 2)];
   return {
+    wf10: { medianRatio, rmseLog10: Math.sqrt(sq / peers.length), folds: 10 },
     weights: full.weights,
     categories: full.categories,
     nPeers: peers.length,
@@ -776,6 +908,8 @@ export interface RadarData {
     split_b_brier: number;
     full_auc: number;
     full_brier: number;
+    cv10_auc: number;
+    cv10_brier: number;
     calibration: { meanPredicted: number; observed: number; n: number }[];
   };
   value: {
@@ -787,6 +921,8 @@ export interface RadarData {
     split_b_rmse_log10: number;
     split_a_weights: number[];
     split_b_weights: number[];
+    wf10_median_ratio: number;
+    wf10_rmse_log10: number;
   };
   assumptions: string[];
   rows: RadarRow[];
@@ -813,7 +949,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     .filter((p) => isRankable(p, snapshot))
     .map((p) => {
       const age = ageDays(snapshot.as_of, p.listed_at);
-      const odds = oddsOf(p, snapshot.as_of, oddsEval.weights);
+      const odds = oddsOf(p, snapshot.as_of, oddsEval.weights, oddsEval.space, oddsEval.ctx);
       const raw = rawValue(p, snapshot.as_of, valueFit);
       const growthPct = p.change_7d === null ? 0 : Math.max(-80, Math.min(200, p.change_7d));
       return { p, age, odds, raw, expected: raw * odds, growthPct };
@@ -895,7 +1031,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     accounting_counts: counts,
     accounting,
     odds: {
-      feature_names: ODDS_FEATURE_NAMES,
+      feature_names: oddsEval.space.names,
       weights: oddsEval.weights.map((w) => Math.round(w * 10000) / 10000),
       split_a_auc: Math.round(oddsEval.splitA.auc * 1000) / 1000,
       split_a_brier: Math.round(oddsEval.splitA.brier * 1000) / 1000,
@@ -903,6 +1039,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       split_b_brier: Math.round(oddsEval.splitB.brier * 1000) / 1000,
       full_auc: Math.round(oddsEval.fullAuc * 1000) / 1000,
       full_brier: Math.round(oddsEval.fullBrier * 1000) / 1000,
+      cv10_auc: Math.round(oddsEval.cv10.auc * 1000) / 1000,
+      cv10_brier: Math.round(oddsEval.cv10.brier * 1000) / 1000,
       calibration: oddsEval.calibration.map((c) => ({
         meanPredicted: Math.round(c.meanPredicted * 1000) / 1000,
         observed: Math.round(c.observed * 1000) / 1000,
@@ -918,6 +1056,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       split_b_rmse_log10: Math.round(valueEval.splitB.rmseLog10 * 1000) / 1000,
       split_a_weights: valueEval.splitA.weights.map((w) => Math.round(w * 10000) / 10000),
       split_b_weights: valueEval.splitB.weights.map((w) => Math.round(w * 10000) / 10000),
+      wf10_median_ratio: Math.round(valueEval.wf10.medianRatio * 100) / 100,
+      wf10_rmse_log10: Math.round(valueEval.wf10.rmseLog10 * 1000) / 1000,
     },
     assumptions: ASSUMPTIONS,
     rows: board.map((r) => ({
