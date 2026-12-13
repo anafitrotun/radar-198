@@ -1,6 +1,6 @@
-// RADAR-198 v3 — entrypoint (Node 22, standard library only).
+// RADAR-198 v5 — entrypoint (Node 22, standard library only).
 //
-// Reads the sealed snapshot, builds the radar-3 board with lib/model.ts,
+// Reads the sealed snapshot, builds the radar-5 board with lib/model.ts,
 // and writes the graded output: board.json, data.js, dashboard/, screenshots/
 // and dossier.json. Run locally with:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.json
@@ -25,7 +25,7 @@ function arg(name: string, fallback: string): string {
 const inputArg = arg('input', '/input');
 const inputFile = inputArg.endsWith('.json') ? inputArg : join(inputArg, 'snapshot.json');
 if (!existsSync(inputFile)) {
-  process.stderr.write('radar-3: no snapshot at ' + inputFile + '\n');
+  process.stderr.write('radar-5: no snapshot at ' + inputFile + '\n');
   process.exit(2);
 }
 const out = arg('output', process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
@@ -34,7 +34,7 @@ const snapshot = parseSnapshot(readFileSync(inputFile, 'utf8'));
 const { board, radar } = buildRadar(snapshot);
 const issue = boardIssue(board, snapshot);
 if (issue !== null) {
-  process.stderr.write('radar-3: board refused: ' + issue + '\n');
+  process.stderr.write('radar-5: board refused: ' + issue + '\n');
   process.exit(1);
 }
 
@@ -59,12 +59,12 @@ function copyFiles(from: string, to: string): string[] {
 copyFiles(join(here, 'dashboard'), join(out, 'dashboard'));
 const shots = copyFiles(join(here, 'screenshots'), join(out, 'screenshots'));
 if (shots.length < 3) {
-  process.stderr.write('radar-3: screenshots/ holds ' + shots.length + ' images: hand in 3\n');
+  process.stderr.write('radar-5: screenshots/ holds ' + shots.length + ' images: hand in 3\n');
   process.exit(1);
 }
 for (const name of shots) {
   if (!IMAGE_NAME.test(name)) {
-    process.stderr.write('radar-3: screenshots/' + name + ': bad image name\n');
+    process.stderr.write('radar-5: screenshots/' + name + ': bad image name\n');
     process.exit(1);
   }
 }
@@ -75,9 +75,9 @@ writeFileSync(
 );
 
 process.stdout.write(
-  'radar-3: ' + snapshot.protocols.length + ' protocols, ' + snapshot.watchlist.length + ' on the watchlist, ' +
+  'radar-5: ' + snapshot.protocols.length + ' protocols, ' + snapshot.watchlist.length + ' on the watchlist, ' +
     board.length + ' rows ranked, ' + radar.accounted + ' accounted\n' +
-    'radar-3: odds AUC held-out ' + radar.odds.split_a_auc + ' / ' + radar.odds.split_b_auc +
+    'radar-5: odds AUC held-out ' + radar.odds.split_a_auc + ' / ' + radar.odds.split_b_auc +
     ', value RMSE log10 held-out ' + radar.value.split_a_rmse_log10 + ' / ' + radar.value.split_b_rmse_log10 + '\n' +
-    'radar-3: wrote ' + join(out, 'board.json') + ', ' + join(out, 'data.js') + ', dashboard, ' + shots.length + ' screenshots and dossier.json\n',
+    'radar-5: wrote ' + join(out, 'board.json') + ', ' + join(out, 'data.js') + ', dashboard, ' + shots.length + ' screenshots and dossier.json\n',
 );
