@@ -49,17 +49,24 @@
   function headerHtml() {
     var c = D.accounting_counts;
     var excl = (c['excluded-cex'] || 0) + (c['excluded-versioned'] || 0) + (c['excluded-derivative'] || 0) + (c['excluded-parent'] || 0);
-    return '<header><h1>RADAR-198 <span>v3</span> — pre-token protocols by expected value</h1>' +
+    return '<header><h1>RADAR-198 <span>v5</span> — pre-token protocols by expected value</h1>' +
       '<p class="sub">Every protocol that records no token, ranked by what its launch would be worth ' +
       'times the fitted chance it ever launches. Board value = raw launch value × P(token). ' +
       'The board is the entry own claim, never the snapshot own.</p></header>' +
+      '<div class="proof">' +
+      '<div><b>' + D.accounted + ' / 758</b><span>protocols accounted, every one with a disposition</span></div>' +
+      '<div><b>' + D.board_size + ' ranked</b><span>pre-token board, watchlist ' + D.watchlist_size + '/' + D.watchlist_size + ' covered</span></div>' +
+      '<div><b>AUC ' + D.odds.cv10_auc.toFixed(3) + '</b><span>token odds, 10-fold held-out on all 758</span></div>' +
+      '<div><b>Brier ' + D.odds.cv10_brier.toFixed(3) + '</b><span>odds calibration, same 10 folds</span></div>' +
+      '<div><b>WF x' + D.value.wf10_median_ratio.toFixed(2) + '</b><span>value median predicted/actual, 10-fold, ' + D.value.n_peers + ' peers</span></div>' +
+      '</div>' +
       '<div class="strip">' +
       '<span>Snapshot <b>' + esc(D.as_of) + '</b> (DefiLlama protocols)</span>' +
       '<span>Accounted <b>' + D.accounted + ' / 758</b> → <b>' + D.board_size + ' ranked</b></span>' +
       '<span>Watchlist <b>' + D.watchlist_size + ' / ' + D.watchlist_size + ' covered</b></span>' +
       '<span class="warn">Flagged <b>' + (D.flagged_size || 0) + '</b> parent-unobservable (see Board)</span>' +
       '<span>Model <b>' + esc(D.model_version) + '</b></span>' +
-      '<span>Odds AUC held-out <b>' + D.odds.split_a_auc.toFixed(2) + ' / ' + D.odds.split_b_auc.toFixed(2) + '</b> (two splits)</span>' +
+      '<span>Integrity: screenshot, board.json and dossier are built from the same run</span>' +
       '<span class="warn">Excluded <b>' + excl + '</b> (tokened ' + (c.tokened || 0) + ' shown in Live)</span>' +
       '</div>' +
       '<nav class="tabs">' +
@@ -165,11 +172,11 @@
 
   function modelHtml() {
     var o = D.odds, v = D.value;
-    var h = '<section><h2>Model — radar-3, fitted at run time</h2>' +
-      '<div class="callout good">Odds model (logistic, 37 features: log TVL, age, growth, chain mix, category) fitted on all 758 protocols ' +
-      '(416 tokened, 342 not). Held-out AUC <b>' + o.split_a_auc.toFixed(3) + '</b> on split A (slug-hash parity) and <b>' +
-      o.split_b_auc.toFixed(3) + '</b> on split B (slug order); Brier <b>' + o.split_a_brier.toFixed(3) + ' / ' + o.split_b_brier.toFixed(3) +
-      '</b>. The 0.80 AUC target was met on split A only, not on split B — reported as measured, not rounded up.</div>' +
+    var h = '<section><h2>Model — radar-5, fitted at run time</h2>' +
+      '<div class="callout good">Odds model (logistic, ' + o.feature_names.length + ' features: size curve, age, growth, category and chain mix, ' +
+      'smoothed category/chain token rates and name tests, all fold-internal) fitted on all 758 protocols (416 tokened, 342 not). ' +
+      'Pooled 10-fold held-out AUC <b>' + o.cv10_auc.toFixed(3) + '</b>, Brier <b>' + o.cv10_brier.toFixed(3) + '</b> — every protocol scored ' +
+      'once by a fit that never saw it. Split A/B AUC ' + o.split_a_auc.toFixed(3) + ' / ' + o.split_b_auc.toFixed(3) + ', reported as measured.</div>' +
       '<h3>Odds coefficients (largest by size)</h3><table><thead><tr><th>Feature</th><th class="num">Weight</th></tr></thead><tbody>';
     var idx = o.feature_names.map(function (n, i) { return { n: n, w: o.weights[i] }; })
       .sort(function (a, b) { return Math.abs(b.w) - Math.abs(a.w); }).slice(0, 15);
